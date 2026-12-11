@@ -1,0 +1,89 @@
+name: Reproduce submitted verification
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/reproduce.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  reproduce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out the submitted code snapshot
+        uses: actions/checkout@v4
+        with:
+          ref: c17f9a368b1e370d9462351e15e7542e1cdecb3d
+          persist-credentials: false
+
+      - name: Verify archive and reproduce finite arithmetic
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo '74ce5b69550446b0f3d3ba6d7c77d547fd3879426c7e88fc1195e442674ba57b  critical-heights-code-only.zip' | sha256sum -c -
+          mkdir reproduced
+          unzip -q critical-heights-code-only.zip -d reproduced
+          cmp SHA256SUMS reproduced/SHA256SUMS
+          cd reproduced
+          sha256sum -c SHA256SUMS
+          (python3 verify/finite_descents.py; python3 verify/phases.py) | tee fresh-finite.txt
+          diff -u verify/finite-results.txt fresh-finite.txt
+
+      - name: Check out pinned mathlib
+        uses: actions/checkout@v4
+        with:
+          repository: leanprover-community/mathlib4
+          ref: c44e0c8ee63ca166450922a373c7409c5d26b00b
+          path: mathlib4
+          persist-credentials: false
+
+      - name: Install Lean 4.19.0 and fetch mathlib cache
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          export PATH="$HOME/.elan/bin:$PATH"
+          elan toolchain install leanprover/lean4:v4.19.0
+          cd mathlib4
+          test "$(git rev-parse HEAD)" = c44e0c8ee63ca166450922a373c7409c5d26b00b
+          lean --version
+          lake exe cache get
+          echo "LEAN_BIN=$(dirname "$(elan which lean)")" >> "$GITHUB_ENV"
+          echo "MATHLIB_DIR=$PWD" >> "$GITHUB_ENV"
+
+      - name: Rebuild nine Lean modules in a clean overlay
+        shell: bash
+        working-directory: reproduced
+        run: |
+          set -euo pipefail
+          test ! -e verify/lean/build
+          python3 verify/lean/run.py ActualShaTriple FirstHasseTwistHeight HasseAnchorCensus HasseAnchorGap HasseFiltration HassePellNoDouble MicroscopicHasseInverse PolarizedHasseCensus HasseCutoffProofs | tee fresh-lean.txt
+
+      - name: Check all 58 fresh axiom reports
+        shell: bash
+        working-directory: reproduced
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, re
+          def reports(path):
+              text = pathlib.Path(path).read_text()
+              rows = re.findall(r"^'([^']+)' depends on axioms: \[([^\]]*)\]$", text, re.M)
+              assert len(rows) == 58, (path, len(rows))
+              results = {name: frozenset(a.strip() for a in axioms.split(',') if a.strip()) for name, axioms in rows}
+              assert len(results) == 58, (path, 'duplicate declarations')
+              return results
+          expected = reports('verify/lean/expanded-build.txt')
+          actual = reports('fresh-lean.txt')
+          assert actual == expected, 'Fresh reports differ from the archived declaration/axiom list'
+          allowed = {'propext', 'Classical.choice', 'Quot.sound'}
+          assert all(axioms <= allowed for axioms in actual.values()), 'Unexpected axioms'
+          assert 'sorryAx' not in pathlib.Path('fresh-lean.txt').read_text()
+          print('Verified 58 distinct declarations; all fresh axiom reports match the submitted archive.')
+          PY
+          echo 'Finite Python checks and all 58 Lean declarations reproduced from the submitted snapshot.' >> "$GITHUB_STEP_SUMMARY"
